@@ -1,0 +1,27 @@
+The Linux IIO subsystem is a home for various drivers intended for data capturing or output. "IIO" is an appreviation coming from "Indistrial Input Output", which gives an idea of the purpose of the subsystem. This may feel vague, but it gets more concrete when we check what type of devices are supported by the drivers in the Linux IIO subsystem. As so often when we seek for the answers, we should resort to the ultimate truth :) "Use the Source Luke":
+\begin{terminal}
+mvaittin@mva-rohm:~/gits/torvalds/linux$ cd drivers/iio/
+mvaittin@mva-rohm:~/gits/torvalds/linux/drivers/iio$ ls -d */
+accel/       cdc/       flow/       light/          potentiostat/  trigger/
+adc/         chemical/  frequency/  magnetometer/   pressure/
+addac/       common/    gyro/       multiplexer/    proximity/
+afe/         dac/       health/     orientation/    resolver/
+amplifiers/  dummy/     humidity/   position/       temperature/
+buffer/      filter/    imu/        potentiometer/  test/
+mvaittin@mva-rohm:~/gits/torvalds/linux/drivers/iio$
+\end{terminal}
+
+I won't go through it all, but we can see things like accelerometers, ADCs (analog to digital converters), chemical sensors, gyroscopes, humidity sensors, light sensors, magnetometers, pressure sensors, temperature sensors... These are indeed devices providing input. Usually something we measure. We do also see things like DACs (digital to analog converters) and amplifiers, which can output data we provide. Great. Now we have an idea, what kind of devices we are working with.
+
+For input devices, we want to be able to read the current measurement value. So, for an ADC, we want to read voltage. For a temperature sensor, we want to get the temperature reading. In general for IIO input devices, we want to obtain a number, representing the measurement done by the device. Analogously, for output devices we want to be able to write a number to device, which will then result the device to output something. For example, for DAC we want to be able to write a number which will then cause the DAC to output corresponding voltage. Simple, right? But why do we need a framework for this?
+
+Let's jump to the boots of a device-vendor for a very brief moment. We keep it very brief so griefs like semiconductor cycle, CRA, ISO26262, patents and warranties won't catch us. Or, thinking of those threats, let's just do a completely unrealistic, imaginery scenario. Then we don't have to worry about terrifying things! Let's say we are producing a very cool device, which monitors input voltage using an ADC. Our product has been a success, and we have sold a great number of devices measuring the voltage using the 8-bit SPI ADC, capable of measuring voltages from 0 to 5V. Now, as we do imaginery scneario, we can imagine our stock of those ADCs is exhausted (which would never happen, right?), and our trusted supplier has doubled the prizing (which could never happen either, right?). I imagine this would feel like robbery, so I would like to search for an alternative ADC. While doing this, I meet a salesman who really knows how to arrange a business dinner... The next morning I notice I've bought a great stock of new ADCs for the next batch of the devices to be produced. It seems the packaging is same, and we have right pins on the right places, so I at least started the evening having the HARDWARE compatibility in mind. Unfortunately, these new devices seem to be 10-bit, not 8-bit ADCs. Data-sheet also shows a bit peculiar communication protocol being used on top of the SPI. I have no memories what-so-ever about the software support for these new devices. A drop of cold sweat runs my forehead when I do some quick googling. Luckily the google shows there is an IIO driver also for our new ADC. Our old ADC was also handled via IIO, so there shouldn't be a problem, right? RIGHT?
+
+Now we can jump out of those imaginary shoes, and just wonder if our device manufacturer was actually safe?
+\begin{question}
+Would there be software changes required, and if there would, how big?
+\end{question}
+Let's have a goal. At the end of this article, we can answer to this question with some confidence :)
+
+
+

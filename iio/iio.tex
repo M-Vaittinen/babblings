@@ -1,0 +1,135 @@
+\documentclass{scrartcl}
+%\documentclass{article}
+\title{Linux IIO Subsystem}
+\subtitle{Fiksu Vekotin}
+%\date[ISPN ’80]{Dec 14 2026}
+\date{\today}
+%\author[Euclid]{Matti Vaittinen \texttt{mazziesaccount@gmail.com}}
+\author{Matti Vaittinen \texttt{mazziesaccount@gmail.com}}
+
+\usepackage{hyperref}
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue,
+    filecolor=magenta,      
+    urlcolor=cyan,
+    pdftitle={Overleaf Example},
+    pdfpagemode=FullScreen,
+    }
+
+\urlstyle{same}
+
+\usepackage[most]{tcolorbox}
+\tcbuselibrary{listings}
+
+\newtcblisting{textdoc}{
+  listing only,
+  listing options={
+    basicstyle=\ttfamily\scriptsize,
+    columns=fullflexible,
+    keepspaces=true,
+    breaklines=true,
+    showstringspaces=false
+  },
+  colback=gray!4!white,
+%  colframe=blue!55!black,
+%  colback=lightgray,
+%  colupper=white,
+%  colframe=black,
+  boxrule=0pt,
+  arc=2mm,
+  left=2mm,
+  right=2mm,
+  top=1mm,
+  bottom=1mm
+}
+
+\newtcblisting{ccode}{
+  listing only,
+  listing options={
+    basicstyle=\ttfamily\small,
+    language=C,
+    columns=fullflexible,
+    keepspaces=true,
+    breaklines=true,
+    showstringspaces=false
+  },
+  colback=gray!4!white,
+%  colframe=blue!55!black,
+%  colback=lightgray,
+%  colupper=white,
+%  colframe=black,
+  boxrule=0pt,
+  arc=2mm,
+  left=2mm,
+  right=2mm,
+  top=1mm,
+  bottom=1mm
+}
+
+\newtcblisting{terminal}{
+  listing only,
+  listing options={
+    basicstyle=\ttfamily\small,
+    columns=fullflexible,
+    keepspaces=true,
+    breaklines=true,
+    showstringspaces=false
+  },
+  colback=black,
+  colupper=white,
+  colframe=black,
+  boxrule=0pt,
+  arc=2mm,
+  left=2mm,
+  right=2mm,
+  top=1mm,
+  bottom=1mm
+}
+
+\newtcolorbox{question}{
+  breakable,
+  enhanced,
+  colback=blue!4!white,
+  colframe=blue!55!black,
+  boxrule=0pt,
+  leftrule=2pt,
+  arc=0pt,
+  left=7pt,
+  right=7pt,
+  top=5pt,
+  bottom=5pt,
+  before skip=\medskipamount,
+  after skip=\medskipamount,
+  fontupper=\itshape,
+  title={Question},
+  fonttitle=\bfseries,
+  coltitle=blue!55!black,
+  colbacktitle=blue!4!white,
+  attach title to upper,
+  before upper={\itshape}
+}
+
+\begin{document}
+\maketitle
+
+\tableofcontents
+
+\section{Introduction}
+\input{chapters/introduction}
+
+\section{Typical structure of a Linux Kernel (IIO) driver}
+\input{chapters/chapter02}
+
+\section{IIO reading a value, scales and channels}
+\input{chapters/chapter03}
+
+\section{Chapter Three Title}
+%\input{chapters/chapter03}
+
+\section{Chapter Four Title}
+%\input{chapters/chapter04}
+
+\section{Conclusion}
+%\input{chapters/conclusion}
+\end{document}

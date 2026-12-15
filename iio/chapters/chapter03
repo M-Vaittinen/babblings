@@ -1,0 +1,300 @@
+What if, (I really love books by Randall Munroe), we had a sensor, which measures temperature and stores it as 16-bit value, to two consequent 8-bit registers where we can read it from. The top half of 16-bit temperature value (bits [15:8]) are in first register and rest (bits [7:0]) in the second register. Cool, so our driver can (assuming it uses regmap), could have a function:
+%\begin{lstlisting}[language=C]
+\begin{ccode}
+static int chip_read_temp(struct bm1390_data *data, int *temp)
+{
+        __be16 temp_raw;
+        int ret;
+
+        ret = regmap_bulk_read(data->regmap, CHIP_REG_TEMP_HI, &temp_raw,
+                               sizeof(temp_raw));
+        if (ret)
+                return ret;
+
+        *temp = be16_to_cpu(temp_raw);
+
+        return 0;
+}
+\end{ccode}
+Where we see the 16-bit temperature value being read, starting from \texttt{'CHIP\_REG\_TEMP\_HI'} register, straight into a 16-bit big-endian variable called \texttt{'temp\_raw'}:
+\begin{ccode}
+	__be16 temp_raw;
+...
+	ret = regmap_bulk_read(data->regmap, BM1390_REG_TEMP_HI, &temp_raw,
+			       sizeof(temp_raw));
+\end{ccode}
+
+and then converted to host endianess, and passed to caller via temp pointer that was provided as argument:
+
+\begin{ccode}
+	*temp = be16_to_cpu(temp_raw);
+\end{ccode}
+
+I know, this is done in-kernel driver, and you would love to know how this value gets returned to userspace-program. No worries, we will come to dirty details later in this article.
+
+\begin{question}
+Assuming value finds it's way to the user-space, are we done now? What if  our sensor returns the meaning of life, 42?
+\end{question}
+
+\subsection{Scales}
+
+So, above we read 16-bit value. This means the smallest value in our register can be 0, and greatest can be 0xffff (65535). Let's do our usual boots swapping and become a software developer, who is afraid of going out if it is too cold. We just finished a cool'n hot thermometer UI, which only needs to get the reading from the sensor. Now, if our sensor returns the already mentioned 42, what should our software developer do? Well, it depends. What is this 42? Is it Fahrenheit? Celsius? Kelvin? Something else? And how do we know?
+
+If we are a device-driver writer, we should go read the data-sheet. If we do an assumption the sensor we are reading is ROHM BM1390 pressure sensor, which includes also a temperature sensor, (which just happens to have this type of 16-bit temperature register ;) ) then our data-sheet says we can convert the value to Celsius by dividing it with 32. It also says that values are signed, usual 2-bit complements. (Great! I just noticed I've made a bug in BD1390 driver. You may or may not spot it in above code. Don't worry if you don't. I made it and it has also slipped through the many reviews to the kernel, so it is not as obvious as it now seems. Anyways, I'd better go fix it). So, for us as a driver writer this is now clear. We write driver for OUR sensor, and don't really care about other sensors or their (probably heretic!) data formats. Still, for someone writing a thermometer application, sensor specific data-format is not the way to go. Application writer wants his/her application to work on any vendor's sensor hardware. Or, at least they should... So now we need some standardization. And standardization we have.
+At this point it is good to mention that IIO provides a set of sysfs files as one user-space interfact to devices. Each of the devices registered to IIO will be represented by a folder under /sys/bus/iio/devices as iio:device<N>, where <N> is a number. Files inside this folder (and sub-folders) are sysfs interface. Reading or writing them will aceess the device-driver, which will further access the device. The Linux user-space interfaces are sacred. They are not intentionally broken, and they tend to be well specified. So is the case here. We can go in Linux kernel source tree and read Documentation/ABI/testing/sysfs-bus-iio \url{https://elixir.bootlin.com/linux/v7.4-rc4/source/Documentation/ABI/testing/sysfs-bus-iio} to see the list of possible IIO sysfs files, and values they represent. It may not be so obvious without a device, but temperature from sensors can be provided via two different types of sysfs files.
+
+\begin{textdoc}
+What:		/sys/bus/iio/devices/iio:deviceX/in_temp_raw
+What:		/sys/bus/iio/devices/iio:deviceX/in_tempY_raw
+What:		/sys/bus/iio/devices/iio:deviceX/in_temp_x_raw
+What:		/sys/bus/iio/devices/iio:deviceX/in_temp_y_raw
+What:		/sys/bus/iio/devices/iio:deviceX/in_temp_ambient_raw
+What:		/sys/bus/iio/devices/iio:deviceX/in_temp_object_raw
+KernelVersion:	2.6.35
+Contact:	linux-iio@vger.kernel.org
+Description:
+		Raw (unscaled no bias removal etc.) temperature measurement.
+		If an axis is specified it generally means that the temperature
+		sensor is associated with one part of a compound device (e.g.
+		a gyroscope axis). The ambient and object modifiers distinguish
+		between ambient (reference) and distant temperature for contact-
+		less measurements. Units after application of scale and offset
+		are milli degrees Celsius.
+\end{textdoc}
+
+So, reading this it appears our driver can indeed just return the raw value which can then be read by the application using file:
+
+\begin{textdoc}
+/sys/bus/iio/devices/iio:deviceX/in_temp_raw
+\end{textdoc}
+
+Reading further says that applying scale and offset to this value, must result milli degrees Celsius. Before you even wonder how the UI application can know the offset and scale for our sensor - here are couple of more sysfs files and their specification:
+
+\begin{textdoc}
+What:		/sys/bus/iio/devices/iio:deviceX/in_tempY_offset
+What:		/sys/bus/iio/devices/iio:deviceX/in_temp_offset
+What:		/sys/bus/iio/devices/iio:deviceX/in_pressureY_offset
+What:		/sys/bus/iio/devices/iio:deviceX/in_pressure_offset
+What:		/sys/bus/iio/devices/iio:deviceX/in_humidityrelative_offset
+What:		/sys/bus/iio/devices/iio:deviceX/in_magn_offset
+What:		/sys/bus/iio/devices/iio:deviceX/in_rot_offset
+What:		/sys/bus/iio/devices/iio:deviceX/in_angl_offset
+What:		/sys/bus/iio/devices/iio:deviceX/in_capacitanceY_offset
+KernelVersion:	2.6.35
+Contact:	linux-iio@vger.kernel.org
+Description:
+		If known for a device, offset to be added to <type>[Y]_raw prior
+		to scaling by <type>[Y]_scale in order to obtain value in the
+		<type> units as specified in <type>[Y]_raw documentation.
+		Not present if the offset is always 0 or unknown. If Y or
+		axis <x|y|z> is not present, then the offset applies to all
+		in channels of <type>.
+		May be writable if a variable offset can be applied on the
+		device. Note that this is different to calibbias which
+		is for devices (or drivers) that apply offsets to compensate
+		for variation between different instances of the part, typically
+		adjusted by using some hardware supported calibration procedure.
+		Calibbias is applied internally, offset is applied in userspace
+		to the _raw output.
+\end{textdoc}
+
+and
+
+\begin{textdoc}
+KernelVersion:	2.6.35
+Contact:	linux-iio@vger.kernel.org
+Description:
+		If known for a device, scale to be applied to <type>Y[_name]_raw
+		post addition of <type>[Y][_name]_offset in order to obtain the
+		measured value in <type> units as specified in
+		<type>[Y][_name]_raw documentation.  If shared across all in
+		channels then Y and <x|y|z> are not present and the value is
+		called <type>[Y][_name]_scale. The peak modifier means this
+		value is applied to <type>Y[_name]_peak_raw values.
+\end{textdoc}
+Interestingly, the file-listing for the scale does not include 
+\begin{textdoc}
+/sys/bus/iio/devices/iio:deviceX/in_temp_scale
+\end{textdoc}
+
+which I expect to be a bug in the documentation itself - and for which I will send a small fixup patch soon.
+
+For our BM1390, offset is easy. The value is signed two's complement, and raw value 0 represents 0/32 Celsius, meaning there is no offset to be applied. Considering scale: We should return millicelsius, but our value is converted to celsius by dividing it with 32. This means we should divide the value by 32 (to get Celsius) and then multiply it with 1000 to make it milli Celsius. So, in order to get millivolts out of our value, it must be multiplied by 1000 / 32, which equals 31.25. This is our scale. Let's soon see how we can tell this to userland.
+
+Note, according to the interface specification, a device may also return already processed values using:
+\begin{textdoc}
+What:		/sys/bus/iio/devices/iio:deviceX/in_tempY_input
+What:		/sys/bus/iio/devices/iio:deviceX/in_temp_input
+KernelVersion:	2.6.38
+Contact:	linux-iio@vger.kernel.org
+Description:
+		Scaled temperature measurement in milli degrees Celsius.
+\end{textdoc}
+
+This is not too usual though, for a couple of reasons. First of all, applying scale and offset aren't always lossless. Hence, it is better to provide as accurate data as possible (raw data) to application. Application can then decide whether it knows how to use the raw data, or if it should apply the scaling. Furthermore, it is a design princible to only do necessary processing in-kernel. There are couple of reasons for it too. 1. a bug in kernel has more catastrophic results. It usually kills the whole system, and actually cause hardware damage. Similar bug in user-space application will typically just cause the application to be terminated. 2. The kernel has more limted set of tools in use. Floats are usually not usable, 64-bit divisions require special handling, usual libraries aren't available and so on...
+
+Now that we know what a raw-value and scale are, we shall go and see how these are actually handled in IIO kernel driver. Taking a look at the BM1390 driver, we can find following:
+
+\begin{ccode}
+static const struct iio_info bm1390_noirq_info = {
+        .read_raw = &bm1390_read_raw,
+};
+
+static const struct iio_info bm1390_info = {
+        .read_raw = &bm1390_read_raw,
+        .hwfifo_set_watermark = bm1390_set_watermark,
+        .hwfifo_flush_to_buffer = bm1390_fifo_flush,
+};
+
+// snip
+
+static int bm1390_probe(struct i2c_client *i2c)
+{
+	struct bm1390_data *data;
+	struct iio_dev *idev;
+	
+	// snip
+
+	idev = devm_iio_device_alloc(dev, sizeof(*data));
+        if (!idev)
+                return -ENOMEM;
+	
+	// snip
+
+	idev->channels = bm1390_channels;
+        idev->num_channels = ARRAY_SIZE(bm1390_channels);
+        idev->name = "bm1390";
+        idev->modes = INDIO_DIRECT_MODE;
+
+	// snip
+
+        if (i2c->irq > 0) {
+                idev->info = &bm1390_info;
+                idev->modes |= INDIO_BUFFER_SOFTWARE;
+                ret = bm1390_setup_trigger(data, idev, i2c->irq);
+                if (ret)
+                        return ret;
+        } else {
+                idev->info = &bm1390_noirq_info;
+        }
+
+        ret = devm_iio_device_register(dev, idev);
+        if (ret < 0)
+                return dev_err_probe(dev, ret,
+                                     "Unable to register iio device\n");
+
+        return 0;
+}
+\end{ccode}
+
+I am not going to explain how or why the probe() function gets called. That'd explode this writing to me explaining device-trees, busses, LDM and lot's of other stuff, explained better elsewhere. For example in the book "Linux Device Drivers in Action", authored by Kaiwan N Billimoria. So, if you have no idea what probe() is, go read that book for relevant chapters ad then just return to here :) I assume you're already familiar with the basics of writing Linux device-drivers. What comes to IIO, it follows the oh so common pattern of Linux drivers registering to a relevant subsystem. This is, as usual, done by providing necessary information and callback functions as parameters to a registration function.
+
+\begin{ccode}
+        ret = devm_iio_device_register(dev, idev);
+\end{ccode}
+
+\begin{ccode}
+static int bm1390_read_data(struct bm1390_data *data,
+                        struct iio_chan_spec const *chan, int *val, int *val2)
+{
+        int ret, warn;
+
+        guard(mutex)(&data->mutex);
+        /*
+         * We use 'continuous mode' even for raw read because according to the
+         * data-sheet a one-shot mode can't be used with IIR filter.
+         */
+        ret = bm1390_meas_set(data, BM1390_MEAS_MODE_CONTINUOUS);
+        if (ret)
+                return ret;
+
+        switch (chan->type) {
+        case IIO_PRESSURE:
+                msleep(BM1390_MAX_MEAS_TIME_MS);
+                ret = bm1390_pressure_read(data, val);
+                break;
+        case IIO_TEMP:
+                msleep(BM1390_MAX_MEAS_TIME_MS);
+                ret = bm1390_read_temp(data, val);
+                break;
+        default:
+                ret = -EINVAL;
+        }
+        warn = bm1390_meas_set(data, BM1390_MEAS_MODE_STOP);
+        if (warn)
+                dev_warn(data->dev, "Failed to stop measurement (%d)\n", warn);
+
+        return ret;
+}
+
+static int bm1390_read_raw(struct iio_dev *idev,
+                           struct iio_chan_spec const *chan,
+                           int *val, int *val2, long mask)
+{
+        struct bm1390_data *data = iio_priv(idev);
+        int ret;
+
+        switch (mask) {
+        case IIO_CHAN_INFO_SCALE:
+                if (chan->type == IIO_TEMP) {
+                        *val = 31;
+                        *val2 = 250000;
+
+                        return IIO_VAL_INT_PLUS_MICRO;
+                } else if (chan->type == IIO_PRESSURE) {
+			// snip
+                }
+
+                return -EINVAL;
+        case IIO_CHAN_INFO_RAW:
+                if (!iio_device_claim_direct(idev))
+                        return -EBUSY;
+
+                ret = bm1390_read_data(data, chan, val, val2);
+                iio_device_release_direct(idev);
+                if (ret)
+                        return ret;
+
+                return IIO_VAL_INT;
+        default:
+                return -EINVAL;
+        }
+}
+
+// snip
+
+static const struct iio_info bm1390_noirq_info = {
+        .read_raw = &bm1390_read_raw,
+};
+
+static const struct iio_info bm1390_info = {
+        .read_raw = &bm1390_read_raw,
+        .hwfifo_set_watermark = bm1390_set_watermark,
+        .hwfifo_flush_to_buffer = bm1390_fifo_flush,
+};
+
+// snip
+
+static int bm1390_probe(struct i2c_client *i2c)
+{
+	// snip
+
+	        if (i2c->irq > 0) {
+                idev->info = &bm1390_info;
+                idev->modes |= INDIO_BUFFER_SOFTWARE;
+                ret = bm1390_setup_trigger(data, idev, i2c->irq);
+                if (ret)
+                        return ret;
+        } else {
+                idev->info = &bm1390_noirq_info;
+        }
+
+        ret = devm_iio_device_register(dev, idev);
+        if (ret < 0)
+                return dev_err_probe(dev, ret,
+                                     "Unable to register iio device\n");
+
+        return 0;
+}
+\end{ccode}
+

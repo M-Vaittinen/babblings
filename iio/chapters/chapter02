@@ -1,8 +1,17 @@
+\subsection{Subsystem registration}
 Let's take a very brief look on the overall structure of a Linux IIO drivers. Actually, a lot of this is really not IIO specific. Plenty of drivers working with other kernel driver subsystems like regulators, GPIOs, RTCs, Watchdogs and so on, follow similar ideology.
 
-Idea is that the driver contains hardware specific functions to achieve some common settings. For a very simple IIO input driver, there can be just a single read\_raw() function which is provides one measurement result to caller. This function, along with some other information about the driver/device, is then provided to the IIO-core when driver is registered to IIO subsystem. This is typically done at probe() function, which is called by the kernel when a device which can be driven by the driver is found. Similarly, a regulator driver would fill a regulator\_ops structure with pointers to device specific functions (like voltage getting/setting) and a regulator description structure containing other information about the regulator. Then, at probe() the regulator driver would provide this information to the regulator-core when registering. GPIO driver would provide data and operations for things like gpio level setting/getting to GPIO framework, RTC driver data and operations for time getting and setting.
+The grand idea is that hardware specific device-driver knows, how a specific hardare must be operated. It knows all the dirty details. Register addresses, interrupts and quirks. This is not same for other devices. Then we have a subsystem, which provides operations to user. These are similar for similar class of devices, no matter what registers need to be accessed, regulators or clocks enabled or interrupts handled. As a very simple example, an user might want to read a voltage applied to an ADC input. How to ask this is an ABI which should be covered by the subsystem. Same ABI should be provided to user, no matter how underlying ADC hardware is operated. Every device driver does not need to explicitly create the sysfs interface files or handle the user buffers.
+
+The ADC driver, specific to this exact ADC model, should then know the hardware details. It knows that the VCC power must be enabled and measurement needs to be stated by toggling a GPIO (or by writing to a control register over what ever bus this specific hardware is connected to). It also knows how big the measurement data is, and the format of the measurement result. Subsystem code does not need to know these details.
+
+How the request from user is then handed from subsystem to driver, or device output from driver to subsystem? 
+
+Idea is that the driver implements hardware specific functions to achieve some common settings. For a very simple IIO input driver, there can be just a single read\_raw() function which is provides one measurement result to caller. This function, along with some other information about the driver/device, is then provided to the IIO-core when driver is registered to IIO subsystem. When user then requests data from subsystem, the IIO subsystem code checks what is requested and from where, and then calls correct driver callback(s) to perform the action user asked for. The callback (and data) registration is typically done at probe() function, which is called by the kernel when a device which can be driven by the driver is found. Similarly to IIO registration, a regulator driver would fill a regulator\_ops structure with pointers to device specific functions (like voltage getting/setting) and a regulator description structure containing other information about the regulator. Then, at probe() the regulator driver would provide this information to the regulator-core when registering. GPIO driver would provide data and operations for things like gpio level setting/getting to GPIO framework, RTC driver data and operations for time getting and setting. This same pattern is followed throughout the subsystems and drivers.
 
 Now, let's get back to the IIO and I will walk through an example of this using ROHM BM1390 pressure sensor driver, \url{https://elixir.bootlin.com/linux/v7.4-rc4/source/drivers/iio/pressure/rohm-bm1390.c}
+
+\subsection{ROHM bm1390 pressure sensor probe}
 
 Let's take a look at the \texttt{bm1390\_probe()}.
 
@@ -54,14 +63,17 @@ Let's find the spot where we register the driver to the IIO subsystem.
         ret = devm_iio_device_register(dev, idev);
 \end{ccode}
 
-The \texttt{idev} here is our device pointer. We need to fill in the data and functions, which our driver provides to the IIO core. After registration this structure is also used by the IIO core, and IIO core will populate some of it's own internal bookkeeping there. Now, the bm1390 can work with or without IRQs, but when IRQs are omitted the set of supported functionality is more limited. Hence we see different information being stored to \texttt{idev}, depending on whether the IRQs were provided or not. This does not really change the overall logic though. We can just focus on the else branch with \texttt{idev->info = \&bm1390\_noirq\_info} for the sake of the simpicity. We will see more dirty details later, when we take a better look at the buffers and triggers.
+\subsection{IIO device, iio\_dev}
 
-From the top of the probe we can see that \texttt{idev} is a (pointer to a) structure of type \texttt{iio\_dev}, which is declared in the IIO header \url{https://elixir.bootlin.com/linux/v7.4-rc4/source/include/linux/iio/iio.h#L613}. As I said, this is where IIO does bookkeeping, but where our driver also describes it's operations and data to the IIO core.
+The \texttt{idev} here is our IIO device pointer. It is a pointer to a structure of type \texttt{iio\_dev}, which is declared in the IIO header \url{https://elixir.bootlin.com/linux/v7.4-rc4/source/include/linux/iio/iio.h#L613}.
 
 As we saw in introduction, IIO supports quite a few different types of input and output devices. Still, operations supported by many of the devices can be generalized to same type of functionalities like performing a single-shot or buffered measurement, changing measurement frequency, handling hardware FIFOs and watermark interrupts etc. Naturally, not all of the devices support all of the operations, and the IIO core needs to know what the device can do, and have pointers to driver functions actually doing these. This is exactly what we fill-in the \texttt{idev} before calling the \texttt{devm\_iio\_device\_register()}.
 
-Let's look at the \texttt{iio\_dev} structure definition:
+Please note that, after registration to IIO, this structure is used by the IIO core. IIO core will populate some of it's own internal bookkeeping there. So, in general, you should avoid changing data in this structure after registration (except the driver private data stored in priv which belongs to your driver and is not touched by the IIO core).
 
+Now, the bm1390 can work with or without IRQs, but when IRQs are omitted the set of supported functionality is more limited. Hence we see different information being stored to \texttt{idev}, depending on whether the IRQs were provided or not. This does not really change the overall logic though. We can just focus on the else branch with \texttt{idev->info = \&bm1390\_noirq\_info} for the sake of the simpicity. We will see more dirty details later, when we take a better look at the buffers and triggers.
+
+Let's look at the \texttt{iio\_dev} structure definition:
 \begin{ccode}
 **
  * struct iio_dev - industrial I/O device
@@ -125,14 +137,16 @@ struct iio_dev {
 };
 \end{ccode}
 
-This really doesn't look so bad. Structure is relatively small, some other subsystems seem to have way larger description structures. Well, further study will point out that many of the iio\_dev members are also structures, and eventually, there is quite much also in iio\_dev. For the first simple cases we can actually leave a lot to be zeroed. It is also very normal to write the first version of a driver to only support the basic functions, and add more only when needed. So don't worry if this seems like much, you don't need it all immediately and we will gradually continue going through quite a lot of it in this article :) The fields documented as [INTERN] shouldn't be modified by the driver. Let's soon see what information our driver populates before registration.
+Many of the iio\_dev members are also structures, and eventually, there is quite much also in iio\_dev. For the first simple cases we can actually leave a lot to be zeroed. It is also very normal to write the first version of a driver to only support the very basic functionality and add more only when needed. So don't worry if this seems like much, you don't need it all immediately, and we will gradually continue going through more of it in this article :) The fields documented as [INTERN] shouldn't be modified by the driver. Let's soon see what information our driver populates before registration.
+
+
+\subsection{Device instances and private data}
 
 Before we start populating the data in \texttt{idev}, it is a good idea to take a look how it is allocated. It is important to understand that same Linux driver may be used to control multiple similar devices. We could have 1, 10 or 1000 bm1390 connected to the system (assuming we had enough I2C buses). It should be possible that each of the sensors were measuring separately, and some could use interrupts while some might not. Thus the bm1390 driver (and Linux drivers in general) can have multiple \emph{instances} of a driver. Each instance must have own copy of data which may be different between sensors. Thus dynamic allocation is used to allocate own copy of data for each instance.
 
-For driver author it is sufficient to understand that the probe() will be called separately for each of the instances. So, we allocate instance specific data, like the \texttt{idev} and driver private data during the probe().
+For driver author, it is sufficient to understand that the probe() will be called separately for each of the instances. Thus, we can allocate instance specific data, like the \texttt{idev} and driver private data during the probe(). 
 
 Many of the other kernel subsystems leave it completely to the driver to allocate manage and register any device private data. IIO, however, provides a helper function \texttt{devm\_iio\_device\_alloc()} to allocate both the IIO device and the device private data, and then \texttt{iio\_priv()} to obtain the pointer to the private data.
-
 
 \begin{ccode}
 	struct bm1390_data *data; // Device private data
@@ -148,6 +162,7 @@ Many of the other kernel subsystems leave it completely to the driver to allocat
 
 As we see, the size of the private data (and the usual device pointer for devm life-cycle management) needs to be passed to the \texttt{devm\_iio\_device\_alloc()}, while the \texttt{iio\_priv()} just takes pointer to the allocated IIO device and returns the private data pointer.
 
+\subsection{Filling in IIO mode}
 Now that allocating the iio\_device is done, we can see what is filled to it in a very simple case.
 
 \begin{ccode}
@@ -223,11 +238,13 @@ All of the defined mode bits and their documentation can be found from the \url{
 #define INDIO_HARDWARE_TRIGGERED	0x20
 \end{ccode}
 
+\subsection{Filling in channel information}
+
 Then there is \texttt{idev->channels}, which is an array of channel descriptors. For someone not familiar with sensors, the \texttt{channel} is just a single source of data. It is quite obvious when we think of an ADC with 8 imput pins. Each input voltage can be separately measured, and 8-input ADC would be modelled as a single IIO device, with 8 voltage channels. For RGB light sensor, channels could be measurements of RED, GREEN and BLUE light as RGB sensors often have own photo-diodes sensitive for different wave lenghts. Channels do not always need to be physically present in the device though. For example an ambient light sensor (ALS) can have a few photo diodes measuring separate wave lenghts, but users are usually interested in knowing the standardized lux value which is describing the light intensity in a range of wave lengths human eye can see. Hence, ALS could have channels outputting the raw intensity data as measured by each of the photo diodes, but in addition they often have an illuminance channel. This channel is usually not present in hardware, but it is a channel where sensor driver computes and writes lux values, by combining measurement data from various photo diodes. Another, very typical channel which may not be there in sensor hardware, is a timestamp channel. We will see this later. And as you probably guessed by glancing the code above, the \texttt{idev->num\_channels} is what it says, the number of channels we have in the \texttt{channels} array.
 
 Our bm1390 pressure sensor has two "hardware channels" as it can measure both pressure and temperature. It also has a timestamp channel. These are descibed in the \texttt{bm1390\_channels}, which is an array of structures of type \texttt{iio\_chan\_spec}. The very usual \texttt{ARRAY\_SIZE()} macro is used to fill the number of channels, \texttt{idev->num\_channels} with number of elements in our channels array.
 
-First \texttt{const struct iio\_chan\_spec} in our channel descriptor array describes the pressure data channel:
+First \texttt{const struct iio\_chan\_spec} in our channel descriptor array describes the channel 0. We use it as pressure data channel:
 
 \begin{ccode}
 	{
@@ -251,11 +268,13 @@ First \texttt{const struct iio\_chan\_spec} in our channel descriptor array desc
 The \texttt{type} field uses values described in \texttt{enum iio\_chan\_type} \url{https://elixir.bootlin.com/linux/v7.4-rc4/source/include/uapi/linux/iio/types.h#L14}. It is the type of data this channel outputs. For a pressure data, we use the \texttt{IIO\_PRESSURE}.
 
 The \texttt{scan\_index} and \texttt{scan\_type} are used for buffered output. They are almost self explatonary, and we see them used later. They aren't typically needed for a device supporting only the above mentioned, single-shot direct measurement \texttt{INDIO\_DIRECT\_MODE}.
-Finally, \texttt{info\_mask\_*} fields describe properties of the device which can be set/read for each of the channels. These are bitmasks again, as each channel may have multiple properties to read/set. \texttt{IIO\_CHAN\_INFO\_RAW} tells the IIO core, that a raw-data can be read (and/or written in case of an output or input/output device). For the bm1390 pressure channel this means that the raw pressure data can be read. The \texttt{IIO\_CHAN\_INFO\_SCALE} tells the core that scaling value to convert the raw data to meaningful units can be read (and possibly written to change effective sensor gain). Don't worry if this feels vague, we have a full paraghraph about scales later :)
+Finally, \texttt{info\_mask\_*} fields describe properties of the device which can be set/read for each of the channels. These are bitmasks again, as each channel may have multiple properties to read/set. \texttt{IIO\_CHAN\_INFO\_RAW} tells the IIO core, that a raw-data can be read (and/or written in case of an output or input/output device). For the bm1390 pressure channel this means that the raw pressure data can be read. The \texttt{IIO\_CHAN\_INFO\_SCALE} tells the corei, that scaling value to convert the raw data to meaningful units can be read (and possibly written to change effective sensor gain). Don't worry if this feels vague, we will explain scales in details in the next section. :)
 
 Understanding the difference of \texttt{info\_mask\_separate} and \texttt{info\_mask\_shared\_by\_type} in the context of this particular driver is a bit hard. It however becomes much more understandable if we, for example, think of 8 channel ADC. All the channels provide voltage data from different pins. Thus, data can be read separately from each channel. Scale (as a conversion from ADC provided value to meaningful voltage) is typically same for all of the ADC data pins. Thus, each channel does not need own scale, but a single scale, global to whole device, could be provided using \texttt{info\_mask\_shared\_by\_all = BIT(IIO\_CHAN\_INFO\_SCALE)}. But perhaps our ADC has also some other type of channel. This non ADC input voltage channel could have entirely different scale. Then we could use \texttt{info\_mask\_shared\_by\_type} for ADC channels.
 
 As we may later see, all this impacts on how the user-space can see the channel properties.
+
+The next \texttt{const struct iio\_chan\_spec} in our channel descriptor array specifies the channel 1, which we use as a temperature channel:
 
 \begin{ccode}
 	{
@@ -270,7 +289,208 @@ As we may later see, all this impacts on how the user-space can see the channel 
 			.endianness = IIO_BE,
 		},
 	},
+\end{ccode}
+
+The \texttt{type} is now (unsurprizingly) set to \texttt{IIO\_TEMP}, to denote a temperature channel. Then the \texttt{scan\_index} and \texttt{scan\_type} -fields (which we skip for now and which are useful only for buffered data). Our temperature channel, similar to the pressure channel, can be read for a raw-data, which can then be scaled to match expected units. This is what we tell with \texttt{info\_mask\_separate} and \texttt{info\_mask\_shared\_by\_type}.
+
+Our last entry of \texttt{const struct iio\_chan\_spec} array is then channel 2 which we use for a software timestamp:
+
+\begin{ccode}
 	IIO_CHAN_SOFT_TIMESTAMP(2),
+\end{ccode}
+
+We use \texttt{IIO\_CHAN\_SOFT\_TIMESTAMP()} macro, which only takes the channel number as an argument. I think this really makes sense only for the buffered data, and allows us to timestamp the data samples from other channels so users know when samples were taken. As name suggests, this usually is a timestamp originating from the software, which means it is slightly inaccurate.
+
+\subsection{Filling in driver specific function pointers}
+
+Finally, I have been mentioning registering the operations to IIO core. Eg, functions to handle usual IIO driver related tasks. This is what we do with
+
+\begin{ccode}
+	idev->info = &bm1390_noirq_info;
+\end{ccode}
+
+
+Taking a look at the \texttt{bm1390\_noirq\_info}, we see it is type \texttt{struct iio\_info}, and we only assign one function pointer to it:
+
+\begin{ccode}
+static const struct iio_info bm1390_noirq_info = {
+        .read_raw = &bm1390_read_raw,
 };
 \end{ccode}
 
+This is the function to do a single-shot read for what ever we told can be read from our sensor. Right. This is really for reading all things we mentioned can be read in the \texttt{info\_mask\_*} in channel specifications. As a reminder, for bm1390 we did specify:
+
+\begin{ccode}
+	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),
+\end{ccode}
+
+for both the pressure and the temperature channel. So, our \texttt{bm1390\_read\_raw()} should be prepared to get and return single-shot pressure and temperature measurements, as well as channel scaling values as requested by user.
+
+As I have said before, a simple driver can implement only a single-shot device access, but IIO supports much more complex devices. Hence, as you have probably guessed, there are more functions which can be filled into the \texttt{struct iio\_info} structure. You can take a look at them at \url{https://elixir.bootlin.com/linux/v7.4-rc4/source/include/linux/iio/iio.h#L508}.
+
+\begin{ccode}
+/**
+ * struct iio_info - constant information about device
+ * @event_attrs:	event control attributes
+ * @attrs:		general purpose device attributes
+ * @read_raw:		function to request a value from the device.
+ *			mask specifies which value. Note 0 means a reading of
+ *			the channel in question.  Return value will specify the
+ *			type of value returned by the device. val and val2 will
+ *			contain the elements making up the returned value.
+ * @read_raw_multi:	function to return values from the device.
+ *			mask specifies which value. Note 0 means a reading of
+ *			the channel in question.  Return value will specify the
+ *			type of value returned by the device. vals pointer
+ *			contain the elements making up the returned value.
+ *			max_len specifies maximum number of elements
+ *			vals pointer can contain. val_len is used to return
+ *			length of valid elements in vals.
+ * @read_avail:		function to return the available values from the device.
+ *			mask specifies which value. Note 0 means the available
+ *			values for the channel in question.  Return value
+ *			specifies if a IIO_AVAIL_LIST or a IIO_AVAIL_RANGE is
+ *			returned in vals. The type of the vals are returned in
+ *			type and the number of vals is returned in length. For
+ *			ranges, there are always three vals returned; min, step
+ *			and max. For lists, all possible values are enumerated.
+ * @write_raw:		function to write a value to the device.
+ *			Parameters are the same as for read_raw.
+ * @read_label:		function to request label name for a specified label,
+ *			for better channel identification.
+ * @write_raw_get_fmt:	callback function to query the expected
+ *			format/precision. If not set by the driver, write_raw
+ *			returns IIO_VAL_INT_PLUS_MICRO.
+ * @read_event_config:	find out if the event is enabled.
+ * @write_event_config:	set if the event is enabled.
+ * @read_event_value:	read a configuration value associated with the event.
+ * @write_event_value:	write a configuration value for the event.
+ * @read_event_label:	function to request label name for a specified label,
+ *			for better event identification.
+ * @validate_trigger:	function to validate the trigger when the
+ *			current trigger gets changed.
+ * @get_current_scan_type: must be implemented by drivers that use ext_scan_type
+ *			in the channel spec to return the index of the currently
+ *			active ext_scan type for a channel.
+ * @update_scan_mode:	function to configure device and scan buffer when
+ *			channels have changed
+ * @debugfs_reg_access:	function to read or write register value of device
+ * @debugfs_reg64_access: function to read or write 64-bit register value of
+ *			device. debugfs_reg_access() and debugfs_reg64_access()
+ *			are mutually exclusive, but the 64-bit variant has
+ *			precedence in case both are implemented.
+ * @fwnode_xlate:	fwnode based function pointer to obtain channel specifier index.
+ * @hwfifo_set_watermark: function pointer to set the current hardware
+ *			fifo watermark level; see hwfifo_* entries in
+ *			Documentation/ABI/testing/sysfs-bus-iio for details on
+ *			how the hardware fifo operates
+ * @hwfifo_flush_to_buffer: function pointer to flush the samples stored
+ *			in the hardware fifo to the device buffer. The driver
+ *			should not flush more than count samples. The function
+ *			must return the number of samples flushed, 0 if no
+ *			samples were flushed or a negative integer if no samples
+ *			were flushed and there was an error.
+ **/
+\end{ccode}
+\begin{ccode}
+struct iio_info {
+	const struct attribute_group	*event_attrs;
+	const struct attribute_group	*attrs;
+
+	int (*read_raw)(struct iio_dev *indio_dev,
+			struct iio_chan_spec const *chan,
+			int *val,
+			int *val2,
+			long mask);
+
+	int (*read_raw_multi)(struct iio_dev *indio_dev,
+			struct iio_chan_spec const *chan,
+			int max_len,
+			int *vals,
+			int *val_len,
+			long mask);
+
+	int (*read_avail)(struct iio_dev *indio_dev,
+			  struct iio_chan_spec const *chan,
+			  const int **vals,
+			  int *type,
+			  int *length,
+			  long mask);
+
+	int (*write_raw)(struct iio_dev *indio_dev,
+			 struct iio_chan_spec const *chan,
+			 int val,
+			 int val2,
+			 long mask);
+
+	int (*read_label)(struct iio_dev *indio_dev,
+			 struct iio_chan_spec const *chan,
+			 char *label);
+
+	int (*write_raw_get_fmt)(struct iio_dev *indio_dev,
+			 struct iio_chan_spec const *chan,
+			 long mask);
+
+	int (*read_event_config)(struct iio_dev *indio_dev,
+				 const struct iio_chan_spec *chan,
+				 enum iio_event_type type,
+				 enum iio_event_direction dir);
+
+	int (*write_event_config)(struct iio_dev *indio_dev,
+				  const struct iio_chan_spec *chan,
+				  enum iio_event_type type,
+				  enum iio_event_direction dir,
+				  bool state);
+
+	int (*read_event_value)(struct iio_dev *indio_dev,
+				const struct iio_chan_spec *chan,
+				enum iio_event_type type,
+				enum iio_event_direction dir,
+				enum iio_event_info info, int *val, int *val2);
+
+	int (*write_event_value)(struct iio_dev *indio_dev,
+				 const struct iio_chan_spec *chan,
+				 enum iio_event_type type,
+				 enum iio_event_direction dir,
+				 enum iio_event_info info, int val, int val2);
+
+\end{ccode}
+\begin{ccode}
+	int (*read_event_label)(struct iio_dev *indio_dev,
+				struct iio_chan_spec const *chan,
+				enum iio_event_type type,
+				enum iio_event_direction dir,
+				char *label);
+	int (*validate_trigger)(struct iio_dev *indio_dev,
+				struct iio_trigger *trig);
+	int (*get_current_scan_type)(const struct iio_dev *indio_dev,
+				     const struct iio_chan_spec *chan);
+	int (*update_scan_mode)(struct iio_dev *indio_dev,
+				const unsigned long *scan_mask);
+	int (*debugfs_reg_access)(struct iio_dev *indio_dev,
+				  unsigned int reg, unsigned int writeval,
+				  unsigned int *readval);
+	int (*debugfs_reg64_access)(struct iio_dev *indio_dev,
+				    unsigned int reg, u64 writeval,
+				    u64 *readval);
+	int (*fwnode_xlate)(struct iio_dev *indio_dev,
+			    const struct fwnode_reference_args *iiospec);
+	int (*hwfifo_set_watermark)(struct iio_dev *indio_dev, unsigned int val);
+	int (*hwfifo_flush_to_buffer)(struct iio_dev *indio_dev,
+				      unsigned int count);
+};
+\end{ccode}
+
+At the beginning you can see attribute groups. Those can be used by IIO devices, whose parameters can't be described by any existing IIO sysfs entry.
+\begin{question}
+There are some in-tree drivers which create some extra attributes, but you should avoid that where possible. But why?
+\end{question}
+
+Answer to the question becomes more obvious when you think of existing user-space applications. None of them know about your new attribute, and it is likely they never will. On the other hand, existing sysfs files are what is used by current userland apps, and if your hardware and driver fits to the existing models, then your device and driver can be operated using exsiting applications. (At least in theory. There is good and bad ways of designing applications...)
+
+Well, I won't go through all of operations here. Some will get explained as we go on, some you can guess by name and kerneldoc, and then you can always put in some effort and see how they are used in existing IIO drivers.
+
+I think we have now walked through the overall structure of an IIO driver.
+
+After you have digested this, let's jump to the next section where we take a look at IIO driver's representation of values, as well as scales. Then we take a proper look at \texttt{read\_raw}. 

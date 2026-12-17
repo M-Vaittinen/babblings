@@ -1,3 +1,5 @@
+\subsection{ROHM bm1390, reading temperature data from device}
+
 What if, (I really love books by Randall Munroe), we had a sensor, which measures temperature and stores it as 16-bit value, to two consequent 8-bit registers where we can read it from. The top half of 16-bit temperature value (bits [15:8]) are in first register and rest (bits [7:0]) in the second register. Cool, so our driver can (assuming it uses regmap), could have a function:
 %\begin{lstlisting}[language=C]
 \begin{ccode}
@@ -36,7 +38,7 @@ I know, this is done in-kernel driver, and you would love to know how this value
 Assuming value finds it's way to the user-space, are we done now? What if  our sensor returns the meaning of life, 42?
 \end{question}
 
-\subsection{Scales}
+\subsection{Scales and IIO sysfs interface}
 
 So, above we read 16-bit value. This means the smallest value in our register can be 0, and greatest can be 0xffff (65535). Let's do our usual boots swapping and become a software developer, who is afraid of going out if it is too cold. We just finished a cool'n hot thermometer UI, which only needs to get the reading from the sensor. Now, if our sensor returns the already mentioned 42, what should our software developer do? Well, it depends. What is this 42? Is it Fahrenheit? Celsius? Kelvin? Something else? And how do we know?
 
@@ -135,63 +137,54 @@ This is not too usual though, for a couple of reasons. First of all, applying sc
 
 Now that we know what a raw-value and scale are, we shall go and see how these are actually handled in IIO kernel driver. Taking a look at the BM1390 driver, we can find following:
 
+\subsection{ROHM bm1390, read\_raw}
+
+We scratched the surface of \texttt{read\_raw} in previous section. From there we know that driver can register a texttt{read\_raw} callback to IIO, so IIO can read the channel data and scales.
+
 \begin{ccode}
-static const struct iio_info bm1390_noirq_info = {
-        .read_raw = &bm1390_read_raw,
-};
-
-static const struct iio_info bm1390_info = {
-        .read_raw = &bm1390_read_raw,
-        .hwfifo_set_watermark = bm1390_set_watermark,
-        .hwfifo_flush_to_buffer = bm1390_fifo_flush,
-};
-
-// snip
-
-static int bm1390_probe(struct i2c_client *i2c)
+static int bm1390_read_raw(struct iio_dev *idev,
+                           struct iio_chan_spec const *chan,
+                           int *val, int *val2, long mask)
 {
-	struct bm1390_data *data;
-	struct iio_dev *idev;
-	
-	// snip
+        struct bm1390_data *data = iio_priv(idev);
+        int ret;
 
-	idev = devm_iio_device_alloc(dev, sizeof(*data));
-        if (!idev)
-                return -ENOMEM;
-	
-	// snip
+        switch (mask) {
+        case IIO_CHAN_INFO_SCALE:
+                if (chan->type == IIO_TEMP) {
+                        *val = 31;
+                        *val2 = 250000;
 
-	idev->channels = bm1390_channels;
-        idev->num_channels = ARRAY_SIZE(bm1390_channels);
-        idev->name = "bm1390";
-        idev->modes = INDIO_DIRECT_MODE;
+                        return IIO_VAL_INT_PLUS_MICRO;
+                } else if (chan->type == IIO_PRESSURE) {
+                        /*
+                         * pressure in hPa is register value divided by 2048.
+                         * This means kPa is 1/20480 times the register value,
+                         */
+                        *val = 1;
+                        *val2 = 2048;
 
-	// snip
+                        return IIO_VAL_FRACTIONAL;
+                }
 
-        if (i2c->irq > 0) {
-                idev->info = &bm1390_info;
-                idev->modes |= INDIO_BUFFER_SOFTWARE;
-                ret = bm1390_setup_trigger(data, idev, i2c->irq);
+                return -EINVAL;
+        case IIO_CHAN_INFO_RAW:
+                if (!iio_device_claim_direct(idev))
+                        return -EBUSY;
+
+                ret = bm1390_read_data(data, chan, val, val2);
+                iio_device_release_direct(idev);
                 if (ret)
                         return ret;
-        } else {
-                idev->info = &bm1390_noirq_info;
+
+                return IIO_VAL_INT;
+        default:
+                return -EINVAL;
         }
-
-        ret = devm_iio_device_register(dev, idev);
-        if (ret < 0)
-                return dev_err_probe(dev, ret,
-                                     "Unable to register iio device\n");
-
-        return 0;
 }
 \end{ccode}
 
-I am not going to explain how or why the probe() function gets called. That'd explode this writing to me explaining device-trees, busses, LDM and lot's of other stuff, explained better elsewhere. For example in the book "Linux Device Drivers in Action", authored by Kaiwan N Billimoria. So, if you have no idea what probe() is, go read that book for relevant chapters ad then just return to here :) I assume you're already familiar with the basics of writing Linux device-drivers. What comes to IIO, it follows the oh so common pattern of Linux drivers registering to a relevant subsystem. This is, as usual, done by providing necessary information and callback functions as parameters to a registration function.
-
-\begin{ccode}
-        ret = devm_iio_device_register(dev, idev);
-\end{ccode}
+So, here we see the function which the IIO subsystem calls from a driver, when user wants to get value we advertised is available for a channel. It is really common for drivers to implement a switch-case to demux handling of different requests.
 
 \begin{ccode}
 static int bm1390_read_data(struct bm1390_data *data,
@@ -260,41 +253,68 @@ static int bm1390_read_raw(struct iio_dev *idev,
                 return -EINVAL;
         }
 }
-
-// snip
-
-static const struct iio_info bm1390_noirq_info = {
-        .read_raw = &bm1390_read_raw,
-};
-
-static const struct iio_info bm1390_info = {
-        .read_raw = &bm1390_read_raw,
-        .hwfifo_set_watermark = bm1390_set_watermark,
-        .hwfifo_flush_to_buffer = bm1390_fifo_flush,
-};
-
-// snip
-
-static int bm1390_probe(struct i2c_client *i2c)
-{
-	// snip
-
-	        if (i2c->irq > 0) {
-                idev->info = &bm1390_info;
-                idev->modes |= INDIO_BUFFER_SOFTWARE;
-                ret = bm1390_setup_trigger(data, idev, i2c->irq);
-                if (ret)
-                        return ret;
-        } else {
-                idev->info = &bm1390_noirq_info;
-        }
-
-        ret = devm_iio_device_register(dev, idev);
-        if (ret < 0)
-                return dev_err_probe(dev, ret,
-                                     "Unable to register iio device\n");
-
-        return 0;
-}
 \end{ccode}
+
+When our texttt{read\_raw} gets called, the IIO core provides us pointer to the \texttt{iio\_dev} structure and information about the request via arguments. As we saw in probe(), the \texttt{iio\_dev} gives us a way (\texttt{iio\_priv()}) to access our device's private data, which we can use for driver internal information like state, locks, bus messages, register information and so on. One usually interesting request information is the actual "type of the request", contained in the last \texttt{mask} argument. It should match one of values we have marked to be available in our channel information descriptor (as seen in section 2). For BM1390 that is either the \texttt{IIO\_CHAN\_INFO\_RAW} or the \texttt{IIO\_CHAN\_INFO\_SCALE}. Natuirally, another important thing to know is: What channel this request was for? Thus, the whole channel information structure for the channel whose information was requested, is provided as an argument. We can see how BM1390 driver uses the reuqst type in read\_raw()'s switch-case, to decide if data or scale should be returned to caller.
+
+\begin{ccode}
+        switch (mask) {
+        case IIO_CHAN_INFO_SCALE:
+		// return the scale for the requested channel
+        case IIO_CHAN_INFO_RAW:
+		// return wither pressure or temperature data, depending on the channel
+	}
+\end{ccode}
+
+The scale reading branch of switch is:
+\begin{ccode}
+                if (chan->type == IIO_TEMP) {
+                        *val = 31; 
+                        *val2 = 250000;
+
+                        return IIO_VAL_INT_PLUS_MICRO;
+                } else if (chan->type == IIO_PRESSURE) {
+                        /*
+                         * pressure in hPa is register value divided by 2048.
+                         * This means kPa is 1/20480 times the register value,
+                         */
+                        *val = 1;
+                        *val2 = 2048;
+
+                        return IIO_VAL_FRACTIONAL;
+                }
+
+                return -EINVAL;
+\end{ccode}
+
+Here we can see how the \texttt{chan->type} field, which we initialized to \texttt{IIO\_PRESSURE} for pressure channel and to \texttt{IIO\_TEMP} for temperature channel, is used to determine which channel's scale user wanted to get.
+
+The final thing for this section is to understand how values are used in IIO \texttt{read\_raw()} and \texttt{write\_raw()} functions.
+
+\subsection{IIO raw values}
+
+When talking about scales, we found out that the scale for our temperature channel is 31.25. This is the multiplier user needs to use to convert the raw-value we provide, to milli Celsius. As we know, we can't really use floats in the kernel code. So, how to represent value 31.25? Rounding it to 31 would be quite inaccurate, and it is easy to imagine we might need to report also much smaller scales where fractional part gets very significant. As you probably guessed, IIO has implemented a few ways to make this happen.
+
+The two pointers to integer are passed to the \texttt{read\_raw()} (and two integers to \texttt{write\_raw()}) for value data. IIO provides a few different ways to use these integers. For the \texttt{read\_raw()}, this can be changed by the value returned from the \texttt{read\_raw()}. As we see, the temperature data branch returns \texttt{IIO\_VAL\_INT\_PLUS\_MICRO}. As the name suggests, this means we return integer value in first integer parameter, and fractional value as micro [units, here Celsius] in the other integer. And this is exactly what we see code filling in for temperature scale. Integer part '31' Celsius to \texttt{val} and micro Celsius part 250000 to \texttt{val2}. 31 + 250000 E-6 is exactly the 31.25.
+
+For pressure we see \texttt{IIO\_VAL\_FRACTIONAL} being used. This means that the value which we want to return should be the result of division of the two integer parameters. Eg, \texttt{val} must be divided by the \texttt{val2}.
+
+There are a few other options as well. You can find the usable defines from \url{https://elixir.bootlin.com/linux/v7.4-rc4/source/include/linux/iio/types.h#L30}:
+
+\begin{ccode}
+#define IIO_VAL_INT 1
+#define IIO_VAL_INT_PLUS_MICRO 2
+#define IIO_VAL_INT_PLUS_NANO 3
+#define IIO_VAL_INT_PLUS_MICRO_DB 4
+#define IIO_VAL_INT_MULTIPLE 5
+#define IIO_VAL_INT_64 6 /* 64-bit data, val is lower 32 bits */
+#define IIO_VAL_FRACTIONAL 10
+#define IIO_VAL_FRACTIONAL_LOG2 11
+#define IIO_VAL_CHAR 12
+\end{ccode}
+
+IIO\_VAL\_INT says the value is integer. In this case, the val2 is unused.
+IIO\_VAL\_INT\_PLUS\_NANO is similar to IIO\_VAL\_INT\_PLUS\_MICRO above, but here the fractional part carries more accuracy.
+IIO\_VAL\_INT\_64 is already well explained combination of the two integers.
+IIO\_VAL\_FRACTIONAL\_LOG2 may be a bit hard to understand, but seeing it's (main?) use-case helps. Imagine an ADC (or DAC) with 8-bit value. Let's say it operates on voltage range 0 to 5V, so that this range is evenly divided to 256 voltages, each represeted by a 8bit ADC (or DAC) value. The value 0 being 0 volts, value 255 meaning full 5 volts. Here, the scaling is now done by multiplying the ADC value by 5000/255. The IIO\_VAL\_FRACTIONAL\_LOG2 allows us to just return the number of bits in our ADC/DAC and the voltage range (often from 0 to reference voltage, Eg, directly just the reference power-rail voltage) as val and then the number of bits in ADC (DAC) word in val2.
 

@@ -1,0 +1,17 @@
+Welcome back. I hope you have rested and feel ready for learning something new. It's a great mindset, even if this was all known by you already :)
+
+The raw reads and writes we saw before, are very intuitive and simple to use. Reading a value from a (sysfs) file to get a measurement result, is very cool when you just want to, for example, get a curret voltage level. But what if your use-case becomes more complex one, like monitoring accelerometer to estimate how object is moving? Faster the object changes direction or speed, more important it would become we capture the accelerometer data at the right moment. Imagine trying to measure ball movement using accelerometer. Throwing a ball happens fast, causing significant acceleration in a short time it takes to swing your arm. We should be doing very fast sampling to reliably capture this.
+
+SysFS in it's all cleanliness is not a fast interface. Reading a sysfs file will cause a context switch, and I did learn it's slowness back in the old days, when I first tried to implement fast time getting using sysFS for a project with some hard real-time requirements. Well, it took some profiling but eventually I found out that sysfs is a great control interface, but other options are more feasible for fast data...
+
+In IIO, solution has been buffering. This allows us to capture data from device to a memory buffer, which can often be as fast as the underlying bus connecting the device allows. So, we enable measurement, allow the driver to push the data to buffer, and then read the buffer when proper chunk of data is ready.
+
+Yes. As you probably guessed by now, IIO has a few tools for this quite common use-case.
+
+Oh - you asked what I did with the time getter? I was lucky as I could read the counter with some inline ASM, implementing it in a vDSO function.
+
+\subsection{Buffering, kfifo buffers}
+
+For devices which don't provide a data-ready (or other suitable) IRQ, one way of doing the buffering is implementing an IIO kfifo based buffer. If you use the IRQs, you probably want to check out the triggers and triggered buffer which we cover later. For the kfifo buffers, IIO provides quite nice helpers, so you don't have to do all the underlying fifo setup, teardown and accesses. Please, allow me to pick another completely random in-tree example ... drumroll ... ROHM BU27034 ambient light sensor driver!
+
+I could again show you the very familiar looking IIO \code{iio_dev} setup including populating the \code{struct iio_info} with \code{read_raw}, \code{write_raw}, \code{write_raw_get_fmt} and \code{read_avail} functions, but I shall skip this as you already know the drill.

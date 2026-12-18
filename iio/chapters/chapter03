@@ -137,7 +137,7 @@ This is not too usual though, for a couple of reasons. First of all, applying sc
 
 Now that we know what a raw-value and scale are, we shall go and see how these are actually handled in IIO kernel driver. Taking a look at the BM1390 driver, we can find following:
 
-\subsection{ROHM bm1390, read\_raw}
+\subsection{read\_raw()}
 
 We scratched the surface of \texttt{read\_raw} in previous section. From there we know that driver can register a texttt{read\_raw} callback to IIO, so IIO can read the channel data and scales.
 
@@ -291,7 +291,7 @@ Here we can see how the \texttt{chan->type} field, which we initialized to \text
 
 The final thing for this section is to understand how values are used in IIO \texttt{read\_raw()} and \texttt{write\_raw()} functions.
 
-\subsection{IIO raw values}
+\subsection{IIO raw value representation}
 
 When talking about scales, we found out that the scale for our temperature channel is 31.25. This is the multiplier user needs to use to convert the raw-value we provide, to milli Celsius. As we know, we can't really use floats in the kernel code. So, how to represent value 31.25? Rounding it to 31 would be quite inaccurate, and it is easy to imagine we might need to report also much smaller scales where fractional part gets very significant. As you probably guessed, IIO has implemented a few ways to make this happen.
 
@@ -319,6 +319,8 @@ There are a few other options as well. You can find the usable defines from \url
 \item IIO\_VAL\_INT\_64 is already well explained combination of the two integers.
 \item IIO\_VAL\_FRACTIONAL\_LOG2 may be a bit hard to understand, but seeing it's (main?) use-case helps. Imagine an ADC (or DAC) with 8-bit value. Let's say it operates on voltage range 0 to 5V, so that this range is evenly divided to 256 voltages, each represeted by a 8bit ADC (or DAC) value. The value 0 being 0 volts, value 255 meaning full 5 volts. Here, the scaling is now done by multiplying the ADC value by 5000/255. The IIO\_VAL\_FRACTIONAL\_LOG2 allows us to just return the number of bits in our ADC/DAC and the voltage range (often from 0 to reference voltage, Eg, directly just the reference power-rail voltage) as val and then the number of bits in ADC (DAC) word in val2.
 \end{itemize}
+
+\subsection{write\_raw()}
 
 So, the end is near. For this section. Still, before the lights are out, I want to add couple of words for the raw writes. The BM1390 does not use raw writes for anything so I will pick another, completely random driver, (which again just happens to be maintained by me), the ROHM/Kionix KX022A accelerometer driver as an example. \url{https://elixir.bootlin.com/linux/v7.4-rc4/source/drivers/iio/accel/kionix-kx022a.c} We see the \texttt{write\_raw()} being added in the struct iio\_info just like \texttt{read\_raw} was for bm1390:
 
@@ -394,7 +396,70 @@ Ah. That makes it perfectly clear. Our driver can define the format with this ca
 
 we see that if callback is not implemented, then the \texttt{IIO\_VAL\_INT\_PLUS\_MICRO} is used.
 
-Finally, bm1390  \texttt{read\_raw()} we saw  \texttt{iio\_device\_claim\_direct()} and  \texttt{iio\_device\_release\_direct()} being used:
+\subsection{Available raw values}
+
+Perhaps your eye caught one more function pointer being assigned to the \code{struct iio_info} for the KX022A? Yes. I am talking about the
+\begin{ccode}
+static const struct iio_info kx022a_info = {
+	// snip
+	.read_avail = &kx022a_read_avail,
+	// snip
+}
+\end{ccode}
+
+\begin{question}
+Let's spend a [insert suitable time here] thinking of how user would set the scale for our accelerometer, we can guess what this is. Imagine you have noticed your 16-bit accelerometer values have saturated to the maximum. You read the current scale value 0.00119710083. You know you want to increase the scale (change the G-range the accelerometer works with). What do you do?
+\end{question}
+
+I don't know if you went through the hoops of checking what the scale 0.00119710083 on 16-bit accelerometer means. Congraz if you did, I suspect you learned something, or enforced what you had learned before. :) If you checked the IIO documentation for the units of accelerometer data after the scale has been applied (yes, from the same old Documentation/ABI/testing/sysfs-bus-iio), you know they are m/s\^{}2. So, by multiplying the maximum 16-bit raw accelerometer value \( val_{max} \) (signed because the kx022a accelerometer uses negative values for the other direction on the axis) by the  \( scale \) we get the maximum acceleration. And dividing it with 'g', we'll get the maximum G value:
+\[ Grange_{max} = { val_{max} * scale \over g } \]
+Now, we know \( val_{max} \) is 32767 (maximum 16-bit signed value), scale is 0.00119710083 and for g we can use 9.81:
+
+\[ { 32767 * 0.00119710083 m/s^2 \over 9.81 m/s^2 } = { 39.225402897 \over 9.81 } = 3.998512018 G \]
+YaY! We notice the maximum acceleration we can measure is ~4G. Furthermore, since the data is signed and offset is zero, the minimum value is ~ -4G. Hence, our current measurement range is -4G to +4G.
+
+Then we just download the data-sheet (or open the source code) to find out that kx022a supports (+/-) 2, 4, 8 and 16G ranges. And since our data was saturated, we know we need to pick the bigger G range which is -8G to +8G, and then we just compute the new scale to request as: 
+
+\[ { Grange_{total} \over val_{max} * g } \] getting  \[ { 16 \over 2^{16} * 9,80665 } = 0.00239420166 \]
+Then write just this to the driver as a new scale...
+
+I intended above as illustration of what we lack of ... I am terrified when I realize that at these times of clever AI-generated code, we might indeed have user-space implementation which does this.
+
+Anyways, as you probably already guessed, the \code{read_avail} is used to provide user-space information about usable raw (in this case scale) values. In order to understand the returned value format and structure of the \code{read_avail}, we can inspect the implementation of the \code{kx022a_read_avail()}:
+
+\begin{ccode}
+static int kx022a_read_avail(struct iio_dev *indio_dev,
+                             struct iio_chan_spec const *chan,
+                             const int **vals, int *type, int *length,
+                             long mask)
+{
+        struct kx022a_data *data = iio_priv(indio_dev);
+
+        switch (mask) {
+        case IIO_CHAN_INFO_SAMP_FREQ:
+                *vals = (const int *)kx022a_accel_samp_freq_table;
+                *length = ARRAY_SIZE(kx022a_accel_samp_freq_table) *
+                          ARRAY_SIZE(kx022a_accel_samp_freq_table[0]);
+                *type = IIO_VAL_INT_PLUS_MICRO;
+                return IIO_AVAIL_LIST;
+        case IIO_CHAN_INFO_SCALE:
+                *vals = (const int *)data->chip_info->scale_table;
+                *length = data->chip_info->scale_table_size;
+                *type = IIO_VAL_INT_PLUS_NANO;
+                return IIO_AVAIL_LIST;
+        default:
+                return -EINVAL;
+        }
+}	
+\end{ccode}
+
+What we see is so comfortably familiar switch-case for the 'what was asked'. Then we see that array of supported values should be placed in the \code{**vals}, and number if values in the array to the \code{*length} which were passed as parameters to the function. Finally, we can use the usual IIO-way of returning different types of values (similar to \code{read_raw} by fillin in the IIO value type in the \code{*type}.
+
+Finally, we return \code{IIO_AVAIL_LIST} as a return value, to indicate we did indeed return a list of values. Another option would be returning \code{IIO_AVAIL_RANGE}, in which case we should have filled 3 values (3 IIO values, which can occupy more than 3 ints, depending on the \code{*type}!) to the \code{**vals}, representing the range minimum, range step and range maximum.
+
+\subsection{IIO direct access and buffered modes}
+
+Finally, bm1390 \texttt{read\_raw()} we saw  \texttt{iio\_device\_claim\_direct()} and  \texttt{iio\_device\_release\_direct()} being used:
 
 \begin{ccode}
         case IIO_CHAN_INFO_RAW:
